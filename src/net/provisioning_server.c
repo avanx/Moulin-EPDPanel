@@ -790,9 +790,22 @@ static esp_err_t restart_action_handler(httpd_req_t *request)
     return err;
 }
 
+void provisioning_server_sync_mode(void)
+{
+    if (s_server == NULL) {
+        return;
+    }
+    if (wifi_manager_is_provisioning()) {
+        dns_server_start();
+    } else {
+        dns_server_stop();
+    }
+}
+
 esp_err_t provisioning_server_start(void)
 {
     if (s_server != NULL) {
+        provisioning_server_sync_mode();
         return ESP_OK;
     }
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();

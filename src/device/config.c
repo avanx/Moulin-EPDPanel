@@ -191,14 +191,16 @@ esp_err_t device_config_save_manifest_state(const char *snapshot_id,
                                             uint32_t refresh_after_seconds)
 {
     if (snapshot_id == NULL || snapshot_id[0] == '\0' ||
-        strlen(snapshot_id) > DEVICE_SNAPSHOT_ID_MAX || refresh_after_seconds == 0) {
+        strlen(snapshot_id) > DEVICE_SNAPSHOT_ID_MAX) {
         return ESP_ERR_INVALID_ARG;
     }
 
     nvs_handle_t handle;
     ESP_RETURN_ON_ERROR(nvs_open(NAMESPACE, NVS_READWRITE, &handle), TAG, "open NVS");
     esp_err_t err = nvs_set_str(handle, "snapshot", snapshot_id);
-    if (err == ESP_OK) err = nvs_set_u32(handle, "refresh", refresh_after_seconds);
+    if (err == ESP_OK && refresh_after_seconds > 0) {
+        err = nvs_set_u32(handle, "refresh", refresh_after_seconds);
+    }
     if (err == ESP_OK) err = nvs_commit(handle);
     nvs_close(handle);
     return err;

@@ -8,18 +8,24 @@
 #include "esp_event.h"
 #include "esp_mac.h"
 #include "esp_netif.h"
+#include "esp_timer.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
+
+#define PROVISIONING_SCAN_QUIET_US (30LL * 1000000LL)
 
 static const char *TAG = "wifi";
 static const EventBits_t CONNECTED_BIT = BIT0;
 static EventGroupHandle_t s_events;
 static esp_netif_t *s_sta_netif;
+static esp_netif_t *s_ap_netif;
 static bool s_initialized;
 static bool s_provisioning;
+static bool s_has_sta_config;
 static volatile bool s_scan_running;
 static volatile bool s_scan_ready;
+static int64_t s_last_scan_us;
 static char s_ap_ssid[24];
 
 static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
@@ -104,6 +110,7 @@ esp_err_t wifi_manager_connect(const device_config_t *config, uint32_t timeout_m
     xEventGroupClearBits(s_events, CONNECTED_BIT);
     ESP_RETURN_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_STA), TAG, "set STA mode");
     ESP_RETURN_ON_ERROR(esp_wifi_set_config(WIFI_IF_STA, &station), TAG, "set STA config");
+    s_has_sta_config = true;
 
     esp_err_t err = esp_wifi_start();
     if (err == ESP_ERR_WIFI_CONN) {
@@ -153,7 +160,12 @@ esp_err_t wifi_manager_start_provisioning(void)
         EPD_LOGW(TAG, "unable to stop STA connection: %s",
                  esp_err_to_name(disconnect_err));
     }
-    esp_netif_create_default_wifi_ap();
+    if (s_ap_netif == NULL) {
+        s_ap_netif = esp_netif_create_default_wifi_ap();
+        if (s_ap_netif == NULL) {
+            return ESP_ERR_NO_MEM;
+        }
+    }
     ESP_RETURN_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_APSTA), TAG, "set APSTA mode");
     ESP_RETURN_ON_ERROR(esp_wifi_set_config(WIFI_IF_AP, &access_point), TAG, "set AP config");
     esp_err_t err = esp_wifi_start();
@@ -163,6 +175,47 @@ esp_err_t wifi_manager_start_provisioning(void)
     EPD_LOGI(TAG, "setup AP ready: SSID=%s URL=http://192.168.4.1", s_ap_ssid);
     EPD_LOGD(TAG, "setup AP password=%s", EPD_SETUP_AP_PASSWORD);
     return ESP_OK;
+}
+
+esp_err_t wifi_manager_stop_provisioning(void)
+{
+    if (!s_initialized || !s_provisioning) {
+        return ESP_OK;
+    }
+    s_provisioning = false;
+    s_scan_running = false;
+    s_scan_ready = false;
+    ESP_RETURN_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_STA), TAG, "restore STA mode");
+    EPD_LOGI(TAG, "STA connected; setup AP disabled");
+    return ESP_OK;
+}
+
+esp_err_t wifi_manager_retry_connect(void)
+{
+    if (!s_initialized || !s_has_sta_config) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (wifi_manager_is_connected()) {
+        return ESP_OK;
+    }
+    if (s_scan_running) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (s_last_scan_us > 0 &&
+        (esp_timer_get_time() - s_last_scan_us) < PROVISIONING_SCAN_QUIET_US) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    esp_err_t err = esp_wifi_connect();
+    if (err == ESP_ERR_WIFI_CONN) {
+        return ESP_OK;
+    }
+    if (err != ESP_OK) {
+        EPD_LOGW(TAG, "background STA reconnect attempt failed: %s",
+                 esp_err_to_name(err));
+    } else {
+        EPD_LOGI(TAG, "retrying saved WiFi connection in background");
+    }
+    return err;
 }
 
 esp_err_t wifi_manager_scan(wifi_ap_record_t *records, uint16_t *count)
@@ -191,6 +244,7 @@ esp_err_t wifi_manager_scan(wifi_ap_record_t *records, uint16_t *count)
         },
     };
     EPD_LOGI(TAG, "starting asynchronous WiFi scan");
+    s_last_scan_us = esp_timer_get_time();
     esp_err_t err = esp_wifi_scan_start(&scan, false);
     if (err == ESP_ERR_WIFI_STATE && s_provisioning) {
         /*

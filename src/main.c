@@ -25,11 +25,19 @@ static void polling_task(void *argument)
                 if (wifi_manager_start_provisioning() == ESP_OK) {
                     provisioning_server_start();
                 }
+            } else if (wifi_manager_is_provisioning() &&
+                       device_config_has_wifi(&s_config) &&
+                       (disconnected_seconds % 30) == 0) {
+                wifi_manager_retry_connect();
             }
             continue;
         }
 
         disconnected_seconds = 0;
+        if (wifi_manager_is_provisioning()) {
+            wifi_manager_stop_provisioning();
+            provisioning_server_sync_mode();
+        }
         int64_t poll_started_us = esp_timer_get_time();
         uint32_t wait_seconds = device_control_poll(&s_config);
         int64_t elapsed_us = esp_timer_get_time() - poll_started_us;
@@ -80,13 +88,16 @@ void app_main(void)
     if (wifi_err != ESP_OK) {
         EPD_LOGW(TAG, "WiFi connection failed: %s", esp_err_to_name(wifi_err));
         start_setup_mode();
-        return;
-    }
-
-    ESP_ERROR_CHECK(provisioning_server_start());
-    if (!device_config_is_complete(&s_config) || !device_config_validate(&s_config)) {
-        EPD_LOGW(TAG, "device parameters are incomplete; open the Station IP to configure");
-        return;
+        if (!device_config_is_complete(&s_config) || !device_config_validate(&s_config)) {
+            return;
+        }
+        EPD_LOGI(TAG, "keeping polling task active to recover WiFi automatically");
+    } else {
+        ESP_ERROR_CHECK(provisioning_server_start());
+        if (!device_config_is_complete(&s_config) || !device_config_validate(&s_config)) {
+            EPD_LOGW(TAG, "device parameters are incomplete; open the Station IP to configure");
+            return;
+        }
     }
 
     BaseType_t created = xTaskCreate(polling_task, "display_poll", 10240, NULL, 5, NULL);

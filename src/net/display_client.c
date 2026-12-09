@@ -1,5 +1,7 @@
 #include "net/display_client.h"
 
+#include <ctype.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -35,6 +37,7 @@ typedef struct {
     size_t capacity;
     size_t length;
     char content_sha256[65];
+    uint32_t retry_after_seconds;
     bool overflow;
 } http_context_t;
 
@@ -60,10 +63,38 @@ typedef struct {
     char frame_url[512];
     char sha256[65];
     uint32_t refresh_seconds;
+    bool silent_active;
     size_t byte_size;
     region_manifest_t *regions;
     size_t region_count;
 } manifest_t;
+
+static bool parse_retry_after_seconds(const char *value, uint32_t *out)
+{
+    if (value == NULL || out == NULL) {
+        return false;
+    }
+    while (*value != '\0' && isspace((unsigned char)*value)) {
+        ++value;
+    }
+    if (!isdigit((unsigned char)*value)) {
+        return false;
+    }
+    errno = 0;
+    char *end = NULL;
+    unsigned long long parsed = strtoull(value, &end, 10);
+    if (errno != 0 || end == value || parsed == 0 || parsed > UINT32_MAX) {
+        return false;
+    }
+    while (*end != '\0' && isspace((unsigned char)*end)) {
+        ++end;
+    }
+    if (*end != '\0') {
+        return false;
+    }
+    *out = (uint32_t)parsed;
+    return true;
+}
 
 static esp_err_t http_event(esp_http_client_event_t *event)
 {
@@ -80,10 +111,16 @@ static esp_err_t http_event(esp_http_client_event_t *event)
         context->length += event->data_len;
         context->body[context->length] = '\0';
     } else if (event->event_id == HTTP_EVENT_ON_HEADER &&
-               event->header_key != NULL && event->header_value != NULL &&
-               strcasecmp(event->header_key, "X-Content-SHA256") == 0) {
-        snprintf(context->content_sha256, sizeof(context->content_sha256), "%s",
-                 event->header_value);
+               event->header_key != NULL && event->header_value != NULL) {
+        if (strcasecmp(event->header_key, "X-Content-SHA256") == 0) {
+            snprintf(context->content_sha256, sizeof(context->content_sha256), "%s",
+                     event->header_value);
+        } else if (strcasecmp(event->header_key, "Retry-After") == 0) {
+            uint32_t parsed = 0;
+            if (parse_retry_after_seconds(event->header_value, &parsed)) {
+                context->retry_after_seconds = parsed;
+            }
+        }
     }
     return ESP_OK;
 }
@@ -239,6 +276,8 @@ static bool parse_manifest(const char *body, manifest_t *manifest)
     if (valid) {
         manifest->byte_size = (size_t)byte_size->valuedouble;
         manifest->refresh_seconds = (uint32_t)refresh->valuedouble;
+        manifest->silent_active =
+            cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(root, "silent_active"));
         /* base_snapshot_id may be absent on full updates. */
         json_string(root, "base_snapshot_id", manifest->base_snapshot_id,
                     sizeof(manifest->base_snapshot_id));
@@ -277,8 +316,12 @@ static uint32_t latency_for_next_refresh(bool force_full)
 }
 
 static int fetch_manifest(const device_config_t *config, manifest_t *manifest,
-                          bool include_snapshot, uint32_t display_latency_ms)
+                          bool include_snapshot, uint32_t display_latency_ms,
+                          uint32_t *retry_after_seconds)
 {
+    if (retry_after_seconds != NULL) {
+        *retry_after_seconds = 0;
+    }
     char url[512];
     int written;
     const char *base = config->server_url;
@@ -322,7 +365,11 @@ static int fetch_manifest(const device_config_t *config, manifest_t *manifest,
 
     esp_err_t err = esp_http_client_perform(client);
     int status = err == ESP_OK ? esp_http_client_get_status_code(client) : -1;
-    EPD_LOGD(TAG, "manifest status=%d bytes=%u", status, (unsigned)context.length);
+    if (retry_after_seconds != NULL) {
+        *retry_after_seconds = context.retry_after_seconds;
+    }
+    EPD_LOGD(TAG, "manifest status=%d bytes=%u retry_after=%u", status,
+             (unsigned)context.length, (unsigned)context.retry_after_seconds);
     if (err != ESP_OK) {
         EPD_LOGW(TAG, "manifest request failed: %s", esp_err_to_name(err));
     } else if (status == 200 && (context.overflow || !parse_manifest(body, manifest))) {
@@ -506,12 +553,18 @@ uint32_t display_client_poll(device_config_t *config, bool force_full)
         EPD_LOGI(TAG, "full-screen refresh requested");
     }
     manifest_t manifest = {0};
+    uint32_t retry_after_seconds = 0;
     uint32_t reported_latency_ms = latency_for_next_refresh(force_full);
     int status = fetch_manifest(config, &manifest, !s_force_full_manifest,
-                                reported_latency_ms);
+                                reported_latency_ms, &retry_after_seconds);
     int64_t display_started_us = status == 200 ? esp_timer_get_time() : 0;
     if (status == 304) {
         s_failures = 0;
+        if (retry_after_seconds > 0) {
+            EPD_LOGD(TAG, "display unchanged; Retry-After=%u s",
+                     (unsigned)retry_after_seconds);
+            return retry_after_seconds;
+        }
         EPD_LOGD(TAG, "display unchanged");
         if (config->refresh_after_seconds > 0) {
             return config->refresh_after_seconds;
@@ -576,15 +629,21 @@ uint32_t display_client_poll(device_config_t *config, bool force_full)
         s_partial_since_full = 0;
         EPD_LOGI(TAG, "full refresh display latency %ums", (unsigned)display_latency_ms);
     }
+    /* During silent time, refresh_after_seconds is a one-shot delay until the
+     * silent window ends; do not overwrite the persisted normal poll interval. */
+    uint32_t persisted_refresh = manifest.silent_active ? 0 : manifest.refresh_seconds;
     if (device_config_save_manifest_state(manifest.snapshot_id,
-                                          manifest.refresh_seconds) != ESP_OK) {
+                                          persisted_refresh) != ESP_OK) {
         EPD_LOGE(TAG, "snapshot displayed but state commit failed");
         return retry_interval();
     }
     snprintf(config->snapshot_id, sizeof(config->snapshot_id), "%s", manifest.snapshot_id);
-    config->refresh_after_seconds = manifest.refresh_seconds;
+    if (!manifest.silent_active) {
+        config->refresh_after_seconds = manifest.refresh_seconds;
+    }
     s_force_full_manifest = false;
     s_failures = 0;
-    EPD_LOGI(TAG, "snapshot committed");
+    EPD_LOGI(TAG, "snapshot committed%s",
+             manifest.silent_active ? " (silent window)" : "");
     return manifest.refresh_seconds;
 }
